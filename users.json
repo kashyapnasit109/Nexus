@@ -1,0 +1,32 @@
+[
+  {
+    "id": "cmlw9ba9x000010jpjoe64984",
+    "name": "Developer",
+    "email": "24CS888@university.edu",
+    "studentId": "24CS888",
+    "password": "$2b$10$7ZqWQaBGy7VA6jxH3lvRJ.mBnpQy3ui10HhlXYrCIalxCc0mExJzK",
+    "batch": "B1",
+    "createdAt": "2026-02-21T11:49:59.878Z",
+    "updatedAt": "2026-02-21T11:49:59.878Z"
+  },
+  {
+    "id": "cmlwa90yg0003omh6lnp2ozz7",
+    "name": "Kashyap",
+    "email": "24CS109@university.edu",
+    "studentId": "24CS109",
+    "password": "$2b$10$tDCw2AfjlmyGy3pSwlkHKuzimHpWYwmD5Rj6x/VNiQcxhmVQvkgAa",
+    "batch": "B1",
+    "createdAt": "2026-02-21T12:16:14.104Z",
+    "updatedAt": "2026-02-21T12:16:14.104Z"
+  },
+  {
+    "id": "cmlwco3p8000domh6nis2ny3n",
+    "name": "John Doe",
+    "email": "24CS110@university.edu",
+    "studentId": "24CS110",
+    "password": "$2b$10$zA9G6AQ2lGhodudiTpgKZOC7d9Wwnpfzmm3mIdAQRyw4FiWYLyMq2",
+    "batch": "B1",
+    "createdAt": "2026-02-21T13:23:56.731Z",
+    "updatedAt": "2026-02-21T13:23:56.731Z"
+  }
+]

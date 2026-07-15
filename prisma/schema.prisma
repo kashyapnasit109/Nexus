@@ -1,0 +1,76 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id               String     @id @default(cuid())
+  name             String
+  email            String     @unique
+  studentId        String     @unique
+  password         String
+  batch            String?
+  googleId         String?    @unique
+  isAdmin          Boolean    @default(false)
+  setupComplete    Boolean    @default(false)
+  resetToken       String?    @unique
+  resetTokenExpiry DateTime?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+  lastAlertSentAt  DateTime?
+  subjects         Subject[]
+  feedbacks        Feedback[]
+}
+
+model Subject {
+  id                 String          @id @default(cuid())
+  name               String
+  code               String
+  userId             String
+  user               User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type               String          @default("LECTURE") // "LECTURE" or "LAB"
+  baseAttended       Int             @default(0)
+  baseTotal          Int             @default(0)
+  trackingStartDate  DateTime        @default(now())
+  schedules          Schedule[]
+  absences           AbsenceRecord[]
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  @@unique([userId, code, type])
+}
+
+model Schedule {
+  id            String  @id @default(cuid())
+  subjectId     String
+  subject       Subject @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  dayOfWeek     Int
+  lecturesCount Int     @default(1)
+  order         Int     @default(0)
+}
+
+model AbsenceRecord {
+  id             String   @id @default(cuid())
+  subjectId      String
+  subject        Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  date           DateTime
+  type           String   @default("ABSENT")
+  lecturesMissed Int      @default(1)
+  notes          String?
+}
+
+model Feedback {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  name      String
+  email     String
+  type      String   @default("FEEDBACK") // "FEEDBACK" | "COMPLAINT" | "QUERY" | "BUG"
+  message   String
+  status    String   @default("UNREAD")   // "UNREAD" | "READ" | "RESOLVED"
+  createdAt DateTime @default(now())
+}
