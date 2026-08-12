@@ -36,16 +36,25 @@ async function compressImage(file: File): Promise<{ base64: string; mime: string
         const blobUrl = URL.createObjectURL(file);
         img.onload = () => {
             URL.revokeObjectURL(blobUrl);
-            const MAX = 1600;
+            // Preserve fine detail the model relies on — tiny batch superscripts (A2/B2/C2),
+            // room/faculty codes, dense legend text. Allow up to 2400px and gently UPSCALE
+            // very small uploads instead of shrinking crisp text into lossy 1600px JPEG.
+            const MAX = 2400, MIN = 1400;
             let { width, height } = img;
-            if (width > MAX || height > MAX) {
-                if (width > height) { height = Math.round(height * MAX / width); width = MAX; }
-                else { width = Math.round(width * MAX / height); height = MAX; }
+            const longest = Math.max(width, height);
+            if (longest > MAX) {
+                const scale = MAX / longest;
+                width = Math.round(width * scale); height = Math.round(height * scale);
+            } else if (longest < MIN) {
+                const scale = MIN / longest;
+                width = Math.round(width * scale); height = Math.round(height * scale);
             }
             const canvas = document.createElement('canvas');
             canvas.width = width; canvas.height = height;
-            canvas.getContext('2d')!.drawImage(img, 0, 0, width, height);
-            const dataURL = canvas.toDataURL('image/jpeg', 0.88);
+            const ctx = canvas.getContext('2d')!;
+            ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, 0, 0, width, height);
+            const dataURL = canvas.toDataURL('image/jpeg', 0.92);
             const [header, base64] = dataURL.split(',');
             resolve({ base64, mime: header.match(/:(.*?);/)?.[1] || 'image/jpeg', previewUrl: dataURL });
         };
@@ -54,9 +63,11 @@ async function compressImage(file: File): Promise<{ base64: string; mime: string
     });
 }
 
-// ─────────────────── OCR-based Gemini extraction ────────────────────────────
-// Uses Tesseract.js (free, no API limit) for OCR then smart regex parsers.
-// If NEXT_PUBLIC_GEMINI_API_KEY is set and working, Gemini is tried first for better accuracy.
+// ─────────────── image → structured data (server-side AI) ───────────────────
+// Parsing now runs on the server routes (/api/ai/*) using the server-only
+// GEMINI_API_KEY (gemini-2.5-flash → 2.5-pro escalation, enforced JSON schema).
+// Tesseract.js is kept ONLY as an offline last-resort if the server call fails —
+// it no longer silently shadows the AI path the way the old NEXT_PUBLIC flow did.
 async function runOCR(imageFile: File): Promise<string> {
     const Tesseract = (await import('tesseract.js')).default;
     const result = await Tesseract.recognize(imageFile, 'eng', {
@@ -65,130 +76,96 @@ async function runOCR(imageFile: File): Promise<string> {
     return result.data.text;
 }
 
-async function callGeminiAttendance(imageBase64: string, mime: string, imageFile: File): Promise<SubjectEntry[]> {
-    // Try Gemini first (if key is configured)
-    const key = process.env.NEXT_PUBLIC_GEMINI_API_KEY;
-    if (key) {
-        try {
-            const { GoogleGenAI } = await import('@google/genai');
-            const ai = new GoogleGenAI({ apiKey: key });
-            const response = await ai.models.generateContent({
-                model: 'gemini-2.0-flash-lite',
-                contents: [{
-                    role: 'user', parts: [
-                        { text: ATTENDANCE_PROMPT },
-                        { inlineData: { mimeType: mime, data: imageBase64 } },
-                    ]
-                }],
-                config: { temperature: 0.05, maxOutputTokens: 8192 },
-            });
-            const raw = (response.text ?? '').trim()
-                .replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```\s*$/i, '').trim();
-            const parsed = JSON.parse(raw.match(/\[[\s\S]*\]/)?.[0] || raw);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                return parsed.filter((s: any) => s.name && Number(s.total) > 0).map((s: any) => ({
-                    id: uid(), name: String(s.name).trim(),
-                    shortName: String(s.shortName || s.name.split(' ').map((w: string) => w[0]).join('')).trim().toUpperCase(),
+async function parseAttendanceImage(imageBase64: string, mime: string, imageFile: File): Promise<{ subjects: SubjectEntry[]; warnings: string[] }> {
+    // Primary: server-side Gemini via the API route.
+    let serverMsg: string | undefined;
+    try {
+        const res = await fetch('/api/ai/parse-attendance', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ imageBase64, mimeType: mime }),
+        });
+        const data = await res.json().catch(() => ({} as any));
+        if (res.ok && Array.isArray(data.subjects) && data.subjects.length > 0) {
+            return {
+                subjects: data.subjects.map((s: any) => ({
+                    id: uid(),
+                    name: String(s.name || '').trim(),
+                    shortName: String(s.shortName || '').trim().toUpperCase(),
                     code: String(s.code || '').trim(),
                     type: s.type === 'LAB' ? 'LAB' : 'LECTURE',
                     attended: Math.max(0, parseInt(s.attended) || 0),
                     total: Math.max(1, parseInt(s.total) || 1),
-                }));
-            }
-        } catch {
-            // Gemini failed (quota/network) — fall through to Tesseract
+                })),
+                warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+            };
         }
+        // Server responded but extracted nothing usable — remember its message so we can
+        // surface it if the offline fallback below also fails.
+        serverMsg = data?.error;
+    } catch {
+        /* network error — fall through to offline OCR */
     }
-    // Tesseract OCR fallback (always works, no API key needed)
-    const ocrText = await runOCR(imageFile);
-    const parsed = parseAttendanceText(ocrText);
-    return parsed.map(s => ({ ...s, id: uid() }));
+
+    // Offline last-resort: Tesseract OCR + regex parser.
+    try {
+        const ocrText = await runOCR(imageFile);
+        const parsed = parseAttendanceText(ocrText).map(s => ({ ...s, id: uid() }));
+        return {
+            subjects: parsed,
+            warnings: parsed.length
+                ? ['Parsed with the offline OCR fallback — please double-check every count.']
+                : (serverMsg ? [serverMsg] : []),
+        };
+    } catch {
+        return { subjects: [], warnings: serverMsg ? [serverMsg] : [] };
+    }
 }
 
-async function callGeminiSchedule(imageBase64: string, mime: string, imageFile: File, subjects: SubjectEntry[], batch: string): Promise<ScheduleSlot[]> {
-    const key = process.env.NEXT_PUBLIC_GEMINI_API_KEY;
-    if (key) {
-        try {
-            const { GoogleGenAI } = await import('@google/genai');
-            const ai = new GoogleGenAI({ apiKey: key });
-            const prompt = buildSchedulePrompt(subjects, batch);
-            const response = await ai.models.generateContent({
-                model: 'gemini-2.0-flash-lite',
-                contents: [{
-                    role: 'user', parts: [
-                        { text: prompt },
-                        { inlineData: { mimeType: mime, data: imageBase64 } },
-                    ]
-                }],
-                config: { temperature: 0.05, maxOutputTokens: 8192 },
-            });
-            const raw = (response.text ?? '').trim()
-                .replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```\s*$/i, '').trim();
-            const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] || raw);
-            const schedule: any[] = parsed.schedule || (Array.isArray(parsed) ? parsed : []);
-            if (schedule.length > 0) {
-                return schedule.filter((s: any) => s.subjectName && s.dayOfWeek >= 1 && s.dayOfWeek <= 6).map((s: any) => ({
-                    id: uid(), subjectName: String(s.subjectName).trim(),
-                    subjectType: s.type === 'LAB' ? 'LAB' : 'LECTURE',
-                    dayOfWeek: parseInt(String(s.dayOfWeek)),
-                    periodsCount: Math.max(1, Math.min(6, parseInt(String(s.periodsCount)) || 1)),
-                }));
-            }
-        } catch {
-            // Fall through to Tesseract
+async function parseScheduleImage(imageBase64: string, mime: string, imageFile: File, subjects: SubjectEntry[], batch: string): Promise<{ slots: ScheduleSlot[]; warnings: string[] }> {
+    // Give the server the known-subject list as plain strings so it can match cells.
+    const subjectStrings = subjects.map(s => `${s.name} (${s.shortName}) — ${s.code} — has ${s.type}`);
+    let serverMsg: string | undefined;
+    try {
+        const res = await fetch('/api/ai/parse-schedule', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ imageBase64, mimeType: mime, subjects: subjectStrings, userBatch: batch }),
+        });
+        const data = await res.json().catch(() => ({} as any));
+        if (res.ok && Array.isArray(data.schedule) && data.schedule.length > 0) {
+            return {
+                slots: data.schedule
+                    .filter((s: any) => s.subjectName && s.dayOfWeek >= 1 && s.dayOfWeek <= 6)
+                    .map((s: any) => ({
+                        id: uid(),
+                        subjectName: String(s.subjectName).trim(),
+                        subjectType: s.type === 'LAB' ? 'LAB' : 'LECTURE',
+                        dayOfWeek: parseInt(String(s.dayOfWeek)),
+                        periodsCount: Math.max(1, Math.min(6, parseInt(String(s.periodsCount)) || 1)),
+                    })),
+                warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+            };
         }
+        serverMsg = data?.error;
+    } catch {
+        /* network error — fall through to offline OCR */
     }
-    // Tesseract OCR fallback
-    const ocrText = await runOCR(imageFile);
-    const parsed = parseScheduleText(ocrText, subjects, batch);
-    return parsed.map(s => ({ id: uid(), subjectName: s.subjectName, subjectType: s.type, dayOfWeek: s.dayOfWeek, periodsCount: s.periodsCount }));
+
+    // Offline last-resort: Tesseract OCR + heuristic parser.
+    try {
+        const ocrText = await runOCR(imageFile);
+        const parsed = parseScheduleText(ocrText, subjects, batch).map(s => ({
+            id: uid(), subjectName: s.subjectName, subjectType: s.type, dayOfWeek: s.dayOfWeek, periodsCount: s.periodsCount,
+        }));
+        return {
+            slots: parsed,
+            warnings: parsed.length
+                ? ['Parsed with the offline OCR fallback — please verify every day of the week.']
+                : (serverMsg ? [serverMsg] : []),
+        };
+    } catch {
+        return { slots: [], warnings: serverMsg ? [serverMsg] : [] };
+    }
 }
-const ATTENDANCE_PROMPT = `You are an expert attendance data extractor for Indian college portals (GTU, Mumbai, VTU, SPPU).
-
-Analyze this attendance screenshot and extract EVERY subject row.
-
-IMPORTANT — the table format:
-- Left columns typically show: Course code (e.g. "CEUC201") / Short name (e.g. "FSE"), Class Type (LECT/LAB/TH/PR), Present/Total (e.g. "18/32"), Percentage
-- Right columns (if present) repeat: Course Code / Short name, full Course Name
-- Extract BOTH lecture AND lab rows as SEPARATE entries if they appear
-- Some rows may say "LAB", "PR", "TW", "Practical" — mark as LAB
-- Others say "LECT", "TH", "Theory", "Lecture" — mark as LECTURE
-
-For EACH row output:
-{
-  "name": "FULL Course Name if visible (e.g. Fundamentals of Software Engineering), else use short name",
-  "shortName": "abbreviation like FSE, COA, FDSA, DAA — extract from 'CEUC201 / FSE' format",
-  "code": "course code like CEUC201, ITUC202 — extract from 'CEUC201 / FSE' format",
-  "type": "LECTURE" or "LAB",
-  "attended": integer attended count,
-  "total": integer total count (NOT percentage)
-}
-
-Number formats:
-  "18/32" → attended:18, total:32
-  "83% (18/32)" → attended:18, total:32
-  "(18, 32)" → attended:18, total:32
-
-Skip: rows with total=0, grand total rows, header rows, percentage-only rows.
-Return ONLY a raw JSON array, no markdown, no extra text:
-[{"name":"...","shortName":"FSE","code":"CEUC201","type":"LECTURE","attended":18,"total":32}]`;
-
-const buildSchedulePrompt = (subjects: SubjectEntry[], batch: string) => `You are an expert Indian college timetable parser.
-
-${batch ? `CRITICAL: User's batch is "${batch}". When timetable has batch sub-columns (A1/A2/B1/B2/C1/C2/Gr-A/Gr-B), ONLY extract slots for batch "${batch}". For lectures (no batch sub-columns), extract all of them.` : 'Extract all slots.'}
-
-Known subjects (match to these):
-${subjects.map((s, i) => `${i + 1}. ${s.name} (${s.shortName}) — ${s.code} — has ${s.type}`).join('\n')}
-
-For each class slot in the timetable:
-- subjectName: use the FULL name from the known subjects list above (match via abbreviation/code shown in timetable cell)
-- dayOfWeek: 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri 6=Sat
-- type: "LECTURE" or "LAB" (labs span 2+ periods or have LAB/P/PR suffix or in batch sub-col)
-- periodsCount: 1 for lecture, 2-3 for labs
-
-Skip: BREAK, LUNCH, FREE, "--", empty cells.
-Return ONLY raw JSON:
-{"schedule":[{"subjectName":"Full Name","dayOfWeek":1,"type":"LECTURE","periodsCount":1}]}`;
 
 
 
@@ -213,7 +190,7 @@ function UploadZone({ onFile, label, preview, loading }: {
                         style={{ width: 44, height: 44, borderRadius: '50%', border: '3px solid rgba(109,40,217,0.2)', borderTopColor: '#6d28d9' }} />
                     <div style={{ textAlign: 'center' }}>
                         <p style={{ color: '#c4b5fd', fontWeight: 800, letterSpacing: '2px', fontSize: '0.8rem', margin: '0 0 4px' }}>READING IMAGE…</p>
-                        <p style={{ color: 'rgba(255,255,255,0.3)', fontSize: '0.73rem', margin: 0 }}>OCR + AI running in browser — no server, no timeout</p>
+                        <p style={{ color: 'rgba(255,255,255,0.3)', fontSize: '0.73rem', margin: 0 }}>AI is extracting your data — this takes a few seconds</p>
                     </div>
                 </div>
             ) : preview ? (
@@ -373,9 +350,13 @@ export default function SetupPage() {
         try {
             const { base64, mime, previewUrl } = await compressImage(file);
             setAttnPreview(previewUrl);
-            const parsed = await callGeminiAttendance(base64, mime, file);
+            const { subjects: parsed, warnings } = await parseAttendanceImage(base64, mime, file);
             setSubjects(parsed);
-            if (parsed.length === 0) setAttnError('No rows extracted — edit the table manually below or try a clearer screenshot.');
+            if (parsed.length === 0) {
+                setAttnError(warnings[0] || 'No rows extracted — edit the table manually below or try a clearer screenshot.');
+            } else if (warnings.length) {
+                setAttnError(warnings.join('  •  '));
+            }
         } catch (e: any) {
             setAttnError(e.message || 'Failed to read attendance.');
         } finally { setAttnLoading(false); }
@@ -386,9 +367,13 @@ export default function SetupPage() {
         try {
             const { base64, mime, previewUrl } = await compressImage(file);
             setSchedPreview(previewUrl);
-            const parsed = await callGeminiSchedule(base64, mime, file, subjects, userBatch);
+            const { slots: parsed, warnings } = await parseScheduleImage(base64, mime, file, subjects, userBatch);
             setSlots(parsed);
-            if (parsed.length === 0) setSchedError('No slots extracted — use + buttons below to add manually.');
+            if (parsed.length === 0) {
+                setSchedError(warnings[0] || 'No slots extracted — use + buttons below to add manually.');
+            } else if (warnings.length) {
+                setSchedError(warnings.join('  •  '));
+            }
         } catch (e: any) {
             setSchedError(e.message || 'Failed to read timetable.');
         } finally { setSchedLoading(false); }
@@ -451,7 +436,7 @@ export default function SetupPage() {
                 </h1>
                 <p style={{ color: 'rgba(255,255,255,0.35)', marginTop: '10px', fontSize: '0.83rem', lineHeight: 1.75 }}>
                     {[
-                        'Upload your attendance screenshot. Gemini reads directly in your browser — no server timeout.',
+                        'Upload your attendance screenshot. AI reads it automatically and extracts every subject, lecture and lab.',
                         'Your batch tells AI which lab columns belong to you (A2 / B2 / C2 style batch timetables).',
                         'Upload your weekly timetable. AI filters your batch\'s lab slots and builds your schedule.',
                         'Review your subjects and weekly schedule. Edit anything, then activate.',
